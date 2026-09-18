@@ -640,6 +640,7 @@
             splitContainer4.Panel2.Controls.Add(buttonDelete);
             splitContainer4.Size = new Size(339, 29);
             splitContainer4.SplitterDistance = 167;
+            splitContainer4.SplitterWidth = 5;
             splitContainer4.TabIndex = 0;
             // 
             // buttonUpdate
@@ -656,7 +657,7 @@
             // 
             // buttonDelete
             // 
-            buttonDelete.Dock = DockStyle.Left;
+            buttonDelete.Dock = DockStyle.Fill;
             buttonDelete.Enabled = false;
             buttonDelete.Location = new Point(0, 0);
             buttonDelete.Name = "buttonDelete";
