@@ -656,11 +656,11 @@
             // 
             // buttonDelete
             // 
-            buttonDelete.Dock = DockStyle.Fill;
+            buttonDelete.Dock = DockStyle.Left;
             buttonDelete.Enabled = false;
             buttonDelete.Location = new Point(0, 0);
             buttonDelete.Name = "buttonDelete";
-            buttonDelete.Size = new Size(168, 29);
+            buttonDelete.Size = new Size(167, 29);
             buttonDelete.TabIndex = 22;
             buttonDelete.Text = "Delete";
             buttonDelete.UseVisualStyleBackColor = true;
