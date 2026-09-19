@@ -31,9 +31,12 @@ DBA application for managing and querying Azure Cosmos DB data.
 ## Configuration
 
 Configuration in `appsettings.json`:
-- ConnectionString: Azure Cosmos DB connection string
-- DatabaseName: Target database name
-- ContainerName: Target container name  
+- ActiveConnectionProfile: Name of the profile selected at startup
+- ConnectionProfiles: List of connection profiles
+  - Name: Profile name
+  - ConnectionString: Azure Cosmos DB connection string
+  - DatabaseName: Target database name
+  - ContainerName: Target container name
 - MaxItemCount: Maximum query result count (default: 100)
 
 ## Technical Stack

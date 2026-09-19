@@ -28,6 +28,8 @@
             buttonLoadData = new Button();
             numericUpDownMaxCount = new NumericUpDown();
             textBoxConnectionString = new TextBox();
+            cmbBoxConnectionProfile = new ComboBox();
+            buttonManageProfiles = new Button();
             label1 = new Label();
             label2 = new Label();
             cmbBoxDatabaseName = new ComboBox();
@@ -108,7 +110,7 @@
             // buttonLoadData
             // 
             buttonLoadData.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-            buttonLoadData.Location = new Point(332, 18);
+            buttonLoadData.Location = new Point(331, 17);
             buttonLoadData.Name = "buttonLoadData";
             buttonLoadData.Size = new Size(61, 23);
             buttonLoadData.TabIndex = 0;
@@ -134,6 +136,28 @@
             textBoxConnectionString.Size = new Size(213, 23);
             textBoxConnectionString.TabIndex = 6;
             textBoxConnectionString.UseSystemPasswordChar = true;
+            textBoxConnectionString.Visible = false;
+            // 
+            // cmbBoxConnectionProfile
+            // 
+            cmbBoxConnectionProfile.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Right;
+            cmbBoxConnectionProfile.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbBoxConnectionProfile.FormattingEnabled = true;
+            cmbBoxConnectionProfile.Location = new Point(113, 18);
+            cmbBoxConnectionProfile.Name = "cmbBoxConnectionProfile";
+            cmbBoxConnectionProfile.Size = new Size(213, 23);
+            cmbBoxConnectionProfile.TabIndex = 24;
+            // 
+            // buttonManageProfiles
+            // 
+            buttonManageProfiles.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Right;
+            buttonManageProfiles.Location = new Point(331, 77);
+            buttonManageProfiles.Name = "buttonManageProfiles";
+            buttonManageProfiles.Size = new Size(61, 23);
+            buttonManageProfiles.TabIndex = 25;
+            buttonManageProfiles.Text = "Manage";
+            buttonManageProfiles.UseVisualStyleBackColor = true;
+            buttonManageProfiles.Click += buttonManageProfiles_Click;
             // 
             // label1
             // 
@@ -141,9 +165,9 @@
             label1.AutoSize = true;
             label1.Location = new Point(8, 21);
             label1.Name = "label1";
-            label1.Size = new Size(99, 15);
+            label1.Size = new Size(40, 15);
             label1.TabIndex = 7;
-            label1.Text = "ConnectionString";
+            label1.Text = "Profile";
             // 
             // label2
             // 
@@ -378,7 +402,7 @@
             // 
             buttonInsert.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             buttonInsert.Enabled = false;
-            buttonInsert.Location = new Point(332, 47);
+            buttonInsert.Location = new Point(331, 47);
             buttonInsert.Name = "buttonInsert";
             buttonInsert.Size = new Size(61, 23);
             buttonInsert.TabIndex = 15;
@@ -390,11 +414,13 @@
             // 
             groupBox1.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             groupBox1.Controls.Add(label2);
+            groupBox1.Controls.Add(buttonManageProfiles);
             groupBox1.Controls.Add(buttonInsert);
             groupBox1.Controls.Add(buttonLoadData);
             groupBox1.Controls.Add(cmbBoxContainerName);
             groupBox1.Controls.Add(numericUpDownMaxCount);
             groupBox1.Controls.Add(textBoxConnectionString);
+            groupBox1.Controls.Add(cmbBoxConnectionProfile);
             groupBox1.Controls.Add(label4);
             groupBox1.Controls.Add(label1);
             groupBox1.Controls.Add(label3);
@@ -718,6 +744,8 @@
         private Button buttonLoadData;
         private NumericUpDown numericUpDownMaxCount;
         private TextBox textBoxConnectionString;
+        private ComboBox cmbBoxConnectionProfile;
+        private Button buttonManageProfiles;
         private Label label1;
         private Label label2;
         private ComboBox cmbBoxDatabaseName;

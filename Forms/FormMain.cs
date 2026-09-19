@@ -56,6 +56,21 @@ namespace CosmosDBClient
         private IConfigurationRoot _configuration;
 
         /// <summary>
+        /// 接続先プロファイルの一覧
+        /// </summary>
+        private List<ConnectionProfile> _connectionProfiles = new List<ConnectionProfile>();
+
+        /// <summary>
+        /// 現在選択中の接続先プロファイル名
+        /// </summary>
+        private string _activeConnectionProfileName;
+
+        /// <summary>
+        /// 接続先プロファイルの選択イベントを抑制するフラグ
+        /// </summary>
+        private bool _suppressConnectionProfileEvents;
+
+        /// <summary>
         /// ページキャッシュの最大保持数
         /// </summary>
         private const int MaxPageCacheSize = 10;
@@ -64,8 +79,6 @@ namespace CosmosDBClient
         /// 新しく作成するタブで使用する既定のクエリ文字列
         /// </summary>
         private const string DefaultQueryText = "SELECT\n    *\nFROM\n    c\nWHERE\n    1 = 1";
-
-
 
         /// <summary>
         /// TOP句の自動挿入を除外する句の一覧
@@ -121,6 +134,7 @@ namespace CosmosDBClient
                 this.Icon = new Icon(iconStream);
 
             _configuration = LoadConfiguration();
+            FormClosing += FormMain_FormClosing;
 
             SetupDatagridview();
             SetupQueryTabs();
@@ -151,13 +165,7 @@ namespace CosmosDBClient
 
             _useHyperlinkHandler = _configuration.GetValue<bool>("AppSettings:EnableHyperlinkHandler");
             _maxItemCount = _configuration.GetValue<int>("AppSettings:MaxItemCount");
-            var connectionString = _configuration.GetValue<string>("AppSettings:ConnectionString");
-            var databaseName = _configuration.GetValue<string>("AppSettings:DatabaseName");
-            var containerName = _configuration.GetValue<string>("AppSettings:ContainerName");
-
-            textBoxConnectionString.Text = connectionString;
-            cmbBoxDatabaseName.Text = databaseName;
-            cmbBoxContainerName.Text = containerName;
+            LoadConnectionProfiles();
             numericUpDownMaxCount.Value = _maxItemCount;
 
             if (_useHyperlinkHandler)
@@ -165,13 +173,6 @@ namespace CosmosDBClient
                 _hyperlinkHandler = new HyperlinkHandler();
             }
 
-            try
-            {
-                InitializeDatabaseAndContainerSelections(databaseName, containerName);
-            }
-            catch (Exception)
-            {
-            }
         }
 
         /// <summary>
@@ -179,11 +180,195 @@ namespace CosmosDBClient
         /// </summary>
         private void HookMetadataSelectionEvents()
         {
+            cmbBoxConnectionProfile.SelectionChangeCommitted += cmbBoxConnectionProfile_SelectionChangeCommitted;
             cmbBoxDatabaseName.SelectionChangeCommitted += cmbBoxDatabaseName_SelectionChangeCommitted;
             cmbBoxDatabaseName.Leave += cmbBoxDatabaseName_Leave;
             cmbBoxContainerName.SelectionChangeCommitted += cmbBoxContainerName_SelectionChangeCommitted;
             cmbBoxContainerName.Leave += cmbBoxContainerName_Leave;
             textBoxConnectionString.Leave += textBoxConnectionString_Leave;
+        }
+
+        /// <summary>
+        /// 接続先プロファイルを読み込む
+        /// </summary>
+        private void LoadConnectionProfiles()
+        {
+            _connectionProfiles = _configuration
+                .GetSection("ConnectionProfiles")
+                .Get<List<ConnectionProfile>>() ?? new List<ConnectionProfile>();
+
+            _connectionProfiles = _connectionProfiles
+                .Where(profile => profile != null && !string.IsNullOrWhiteSpace(profile.Name))
+                .ToList();
+
+            if (_connectionProfiles.Count == 0)
+            {
+                var legacyConnectionString = _configuration.GetValue<string>("AppSettings:ConnectionString");
+                if (!string.IsNullOrWhiteSpace(legacyConnectionString))
+                {
+                    _connectionProfiles.Add(new ConnectionProfile
+                    {
+                        Name = "Default",
+                        ConnectionString = legacyConnectionString,
+                        DatabaseName = _configuration.GetValue<string>("AppSettings:DatabaseName"),
+                        ContainerName = _configuration.GetValue<string>("AppSettings:ContainerName")
+                    });
+                }
+            }
+
+            var preferredProfileName = _configuration.GetValue<string>("AppSettings:ActiveConnectionProfile");
+            _activeConnectionProfileName = _connectionProfiles
+                .FirstOrDefault(profile => string.Equals(profile.Name, preferredProfileName, StringComparison.Ordinal))
+                ?.Name ?? _connectionProfiles.FirstOrDefault()?.Name;
+
+            BindConnectionProfiles(_activeConnectionProfileName);
+            ApplyActiveConnectionProfile();
+        }
+
+        /// <summary>
+        /// 接続先プロファイルの一覧をコンボボックスへ反映する
+        /// </summary>
+        private void BindConnectionProfiles(string selectedProfileName)
+        {
+            _suppressConnectionProfileEvents = true;
+            try
+            {
+                cmbBoxConnectionProfile.Items.Clear();
+                foreach (var profile in _connectionProfiles)
+                {
+                    cmbBoxConnectionProfile.Items.Add(profile);
+                }
+
+                var selectedIndex = _connectionProfiles.FindIndex(profile =>
+                    string.Equals(profile.Name, selectedProfileName, StringComparison.Ordinal));
+                if (selectedIndex >= 0)
+                {
+                    cmbBoxConnectionProfile.SelectedIndex = selectedIndex;
+                }
+            }
+            finally
+            {
+                _suppressConnectionProfileEvents = false;
+            }
+        }
+
+        /// <summary>
+        /// 選択中の接続先プロファイルを画面へ反映する
+        /// </summary>
+        private void ApplyActiveConnectionProfile()
+        {
+            var profile = _connectionProfiles.FirstOrDefault(item =>
+                string.Equals(item.Name, _activeConnectionProfileName, StringComparison.Ordinal));
+
+            if (profile == null)
+            {
+                textBoxConnectionString.Text = string.Empty;
+                cmbBoxDatabaseName.Text = string.Empty;
+                cmbBoxContainerName.Text = string.Empty;
+                return;
+            }
+
+            textBoxConnectionString.Text = profile.ConnectionString ?? string.Empty;
+            cmbBoxDatabaseName.Text = profile.DatabaseName ?? string.Empty;
+            cmbBoxContainerName.Text = profile.ContainerName ?? string.Empty;
+            InitializeDatabaseAndContainerSelections(profile.DatabaseName, profile.ContainerName);
+        }
+
+        /// <summary>
+        /// 接続先プロファイルの選択変更時に接続先を切り替える
+        /// </summary>
+        private void cmbBoxConnectionProfile_SelectionChangeCommitted(object sender, EventArgs e)
+        {
+            if (_suppressConnectionProfileEvents)
+            {
+                return;
+            }
+
+            SaveCurrentProfileMetadata();
+            if (cmbBoxConnectionProfile.SelectedItem is ConnectionProfile profile)
+            {
+                _activeConnectionProfileName = profile.Name;
+                ApplyActiveConnectionProfile();
+                SaveConnectionProfiles();
+            }
+        }
+
+        /// <summary>
+        /// 接続先プロファイル管理画面を表示する
+        /// </summary>
+        private void buttonManageProfiles_Click(object sender, EventArgs e)
+        {
+            SaveCurrentProfileMetadata();
+
+            using var profileForm = new FormConnectionProfiles(_connectionProfiles, _activeConnectionProfileName);
+            if (profileForm.ShowDialog(this) != DialogResult.OK)
+            {
+                return;
+            }
+
+            _connectionProfiles = profileForm.Profiles
+                .Select(profile => profile.Clone())
+                .ToList();
+
+            _activeConnectionProfileName = profileForm.SelectedProfileName;
+            if (string.IsNullOrWhiteSpace(_activeConnectionProfileName) ||
+                !_connectionProfiles.Any(profile => string.Equals(profile.Name, _activeConnectionProfileName, StringComparison.Ordinal)))
+            {
+                _activeConnectionProfileName = _connectionProfiles.FirstOrDefault()?.Name;
+            }
+
+            BindConnectionProfiles(_activeConnectionProfileName);
+            ApplyActiveConnectionProfile();
+            SaveConnectionProfiles();
+        }
+
+        /// <summary>
+        /// 現在の Database / Container を選択中プロファイルへ反映する
+        /// </summary>
+        private void SaveCurrentProfileMetadata()
+        {
+            var profile = _connectionProfiles.FirstOrDefault(item =>
+                string.Equals(item.Name, _activeConnectionProfileName, StringComparison.Ordinal));
+            if (profile == null)
+            {
+                return;
+            }
+
+            profile.ConnectionString = textBoxConnectionString.Text;
+            profile.DatabaseName = cmbBoxDatabaseName.Text;
+            profile.ContainerName = cmbBoxContainerName.Text;
+        }
+
+        /// <summary>
+        /// 接続先プロファイルを設定ファイルへ保存する
+        /// </summary>
+        private void SaveConnectionProfiles()
+        {
+            try
+            {
+                var settingsPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
+                var settings = JObject.Parse(File.ReadAllText(settingsPath));
+                settings["ConnectionProfiles"] = JArray.FromObject(_connectionProfiles);
+
+                var appSettings = settings["AppSettings"] as JObject ?? new JObject();
+                appSettings["ActiveConnectionProfile"] = _activeConnectionProfileName ?? string.Empty;
+
+                settings["AppSettings"] = appSettings;
+                File.WriteAllText(settingsPath, settings.ToString(Formatting.Indented), new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "Profile Save Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        /// <summary>
+        /// フォーム終了時に選択中プロファイルの状態を保存する
+        /// </summary>
+        private void FormMain_FormClosing(object sender, FormClosingEventArgs e)
+        {
+            SaveCurrentProfileMetadata();
+            SaveConnectionProfiles();
         }
 
         /// <summary>
