@@ -56,6 +56,7 @@
             toolStripStatusLabel11 = new ToolStripStatusLabel();
             toolStripStatusLabel12 = new ToolStripStatusLabel();
             toolStripStatusLabel13 = new ToolStripStatusLabel();
+            toolStripButtonCancel = new ToolStripButton();
             cmbBoxContainerName = new ComboBox();
             buttonInsert = new Button();
             groupBox1 = new GroupBox();
@@ -292,7 +293,7 @@
             // statusStrip1
             // 
             statusStrip1.ImageScalingSize = new Size(20, 20);
-            statusStrip1.Items.AddRange(new ToolStripItem[] { toolStripStatusLabel1, toolStripStatusLabel2, toolStripStatusLabel3, toolStripStatusLabel4, toolStripStatusLabel5, toolStripStatusLabel6, toolStripStatusLabel7, toolStripStatusLabel8, toolStripStatusLabel9, toolStripStatusLabel10, toolStripStatusLabel11, toolStripStatusLabel12 });
+            statusStrip1.Items.AddRange(new ToolStripItem[] { toolStripButtonCancel, toolStripStatusLabel1, toolStripStatusLabel2, toolStripStatusLabel3, toolStripStatusLabel4, toolStripStatusLabel5, toolStripStatusLabel6, toolStripStatusLabel7, toolStripStatusLabel8, toolStripStatusLabel9, toolStripStatusLabel10, toolStripStatusLabel11, toolStripStatusLabel12 });
             statusStrip1.Location = new Point(0, 659);
             statusStrip1.Name = "statusStrip1";
             statusStrip1.ShowItemToolTips = true;
@@ -388,6 +389,16 @@
             // 
             toolStripStatusLabel13.Name = "toolStripStatusLabel13";
             toolStripStatusLabel13.Size = new Size(23, 23);
+            // 
+            // toolStripButtonCancel
+            // 
+            toolStripButtonCancel.DisplayStyle = ToolStripItemDisplayStyle.Text;
+            toolStripButtonCancel.Name = "toolStripButtonCancel";
+            toolStripButtonCancel.Size = new Size(47, 20);
+            toolStripButtonCancel.Text = "Cancel";
+            toolStripButtonCancel.ToolTipText = "Cancel the running operation";
+            toolStripButtonCancel.Visible = false;
+            toolStripButtonCancel.Click += toolStripButtonCancel_Click;
             // 
             // cmbBoxContainerName
             // 
@@ -769,6 +780,7 @@
         private ToolStripStatusLabel toolStripStatusLabel11;
         private ToolStripStatusLabel toolStripStatusLabel12;
         private ToolStripStatusLabel toolStripStatusLabel13;
+        private ToolStripButton toolStripButtonCancel;
         private ComboBox cmbBoxContainerName;
         private Button buttonInsert;
         private GroupBox groupBox1;

@@ -30,6 +30,15 @@ namespace CosmosDBClient
         private AdvancedDataGridView dataGridViewResults;
         private TextStyle jsonStringStyle = new TextStyle(Brushes.Black, null, FontStyle.Regular);
         private bool _suppressMetadataSelectionEvents;
+        private int _metadataSelectionVersion;
+        private string _pendingDatabaseName;
+        private string _pendingContainerName;
+        private readonly SemaphoreSlim _containerSelectionLock = new SemaphoreSlim(1, 1);
+        private int _activeOperations;
+        private bool _restoreInsertEnabled;
+        private bool _restoreUpdateEnabled;
+        private bool _restoreDeleteEnabled;
+        private CancellationTokenSource _operationCancellation;
         private DataTable _virtualDataTable;
         private DataTable _originalDataTable;
         private List<string> _columnNames;
@@ -135,6 +144,7 @@ namespace CosmosDBClient
 
             _configuration = LoadConfiguration();
             FormClosing += FormMain_FormClosing;
+            FormClosed += FormMain_FormClosed;
 
             SetupDatagridview();
             SetupQueryTabs();
@@ -260,18 +270,41 @@ namespace CosmosDBClient
             var profile = _connectionProfiles.FirstOrDefault(item =>
                 string.Equals(item.Name, _activeConnectionProfileName, StringComparison.Ordinal));
 
-            if (profile == null)
+            // 切替前の参照と一覧を解除し、取得中の結果を無効にする。
+            _metadataSelectionVersion++;
+            _cosmosDBService = null;
+            _suppressMetadataSelectionEvents = true;
+            try
             {
-                textBoxConnectionString.Text = string.Empty;
-                cmbBoxDatabaseName.Text = string.Empty;
-                cmbBoxContainerName.Text = string.Empty;
-                return;
+                cmbBoxDatabaseName.Items.Clear();
+                cmbBoxContainerName.Items.Clear();
+                textBoxConnectionString.Text = profile?.ConnectionString ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(profile?.DatabaseName))
+                {
+                    cmbBoxDatabaseName.Items.Add(profile.DatabaseName);
+                    cmbBoxDatabaseName.SelectedItem = profile.DatabaseName;
+                }
+                else
+                {
+                    cmbBoxDatabaseName.Text = string.Empty;
+                }
+                cmbBoxContainerName.Text = profile?.ContainerName ?? string.Empty;
+                _pendingDatabaseName = cmbBoxDatabaseName.Text;
+                _pendingContainerName = cmbBoxContainerName.Text;
+            }
+            finally
+            {
+                _suppressMetadataSelectionEvents = false;
             }
 
-            textBoxConnectionString.Text = profile.ConnectionString ?? string.Empty;
-            cmbBoxDatabaseName.Text = profile.DatabaseName ?? string.Empty;
-            cmbBoxContainerName.Text = profile.ContainerName ?? string.Empty;
-            InitializeDatabaseAndContainerSelections(profile.DatabaseName, profile.ContainerName);
+            ClearContainerSettings();
+            ClearConnectionResults();
+            buttonLoadData.Enabled = !string.IsNullOrWhiteSpace(textBoxConnectionString.Text);
+
+            if (profile != null)
+            {
+                InitializeDatabaseAndContainerSelections(profile.DatabaseName, profile.ContainerName);
+            }
         }
 
         /// <summary>
@@ -372,6 +405,36 @@ namespace CosmosDBClient
         }
 
         /// <summary>
+        /// フォーム終了後に共有クライアントを破棄する
+        /// </summary>
+        private void FormMain_FormClosed(object sender, FormClosedEventArgs e)
+        {
+            _metadataSelectionVersion++;
+            CosmosDBService.DisposeClients();
+        }
+
+        /// <summary>
+        /// 切替前の接続先に属する結果とページング状態をクリアする
+        /// </summary>
+        private void ClearConnectionResults()
+        {
+            _virtualDataTable = null;
+            _originalDataTable = null;
+            _columnNames = null;
+            dataGridViewResults.DataSource = null;
+            dataGridViewResults.Columns.Clear();
+            dataGridViewResults.RowCount = 0;
+            _readOnlyColumnIndices.Clear();
+            ClearModificationMarks();
+            _jsonData.Clear();
+            ResetPagingState();
+            UpdateStatusStrip(0, 0, 0, 0);
+            buttonInsert.Enabled = false;
+            buttonUpdate.Enabled = false;
+            buttonDelete.Enabled = false;
+        }
+
+        /// <summary>
         /// 起動時の Database / Container 選択状態を初期化する
         /// </summary>
         /// <param name="databaseName">初期 Database 名</param>
@@ -418,7 +481,8 @@ namespace CosmosDBClient
         /// </summary>
         private async void cmbBoxDatabaseName_Leave(object sender, EventArgs e)
         {
-            if (_suppressMetadataSelectionEvents)
+            if (_suppressMetadataSelectionEvents ||
+                string.Equals(_pendingDatabaseName, cmbBoxDatabaseName.Text, StringComparison.Ordinal))
             {
                 return;
             }
@@ -444,7 +508,8 @@ namespace CosmosDBClient
         /// </summary>
         private async void cmbBoxContainerName_Leave(object sender, EventArgs e)
         {
-            if (_suppressMetadataSelectionEvents)
+            if (_suppressMetadataSelectionEvents ||
+                string.Equals(_pendingContainerName, cmbBoxContainerName.Text, StringComparison.Ordinal))
             {
                 return;
             }
@@ -1044,6 +1109,16 @@ namespace CosmosDBClient
         /// <param name="e">イベントデータ</param>
         private async void buttonLoadData_Click(object sender, EventArgs e)
         {
+            await LoadDataAsync();
+        }
+
+        /// <summary>
+        /// 現在の検索条件でデータをロードし、DataGridView に表示する（ページングモードや大量データの読み込み方法も検索時と同じ）
+        /// </summary>
+        /// <returns>読み込み処理の完了を表す Task</returns>
+        private async Task LoadDataAsync()
+        {
+            var cancellationToken = CancellationToken.None;
             try
             {
                 buttonDelete.Enabled = true;
@@ -1065,6 +1140,7 @@ namespace CosmosDBClient
 
                 // 大量データの場合は進捗表示を行う
                 ShowProgressUI(true, "Loading data...");
+                cancellationToken = OperationCancellationToken;
 
                 var connectionString = textBoxConnectionString.Text;
                 var databaseName = cmbBoxDatabaseName.Text;
@@ -1075,7 +1151,7 @@ namespace CosmosDBClient
                 {
                     // ページングモードの場合
                     var query = BuildQuery(GetCurrentQueryText(), GetMaxItemCount());
-                    var result = await _cosmosDBService.FetchDataPageAsync(query, GetPageSize(), currentPageNumber: 1);
+                    var result = await _cosmosDBService.FetchDataPageAsync(query, GetPageSize(), currentPageNumber: 1, cancellationToken: cancellationToken);
 
                     // 最初のページをキャッシュに追加（サイズ制限付き）
                     AddToPageCache(result.Data.Copy());
@@ -1097,12 +1173,12 @@ namespace CosmosDBClient
                 else if (_virtualModeEnabled && GetMaxItemCount() > 1000)
                 {
                     // 大量データの場合はバッファリングを使用
-                    await UpdateVirtualDataGridView(BuildQuery(GetCurrentQueryText(), GetMaxItemCount()), 1000);
+                    await UpdateVirtualDataGridView(BuildQuery(GetCurrentQueryText(), GetMaxItemCount()), 1000, cancellationToken);
                 }
                 else
                 {
                     // 通常の更新処理
-                    await UpdateDatagridView();
+                    await UpdateDatagridView(cancellationToken);
                 }
 
                 await DisplayContainerSettingsAsync();
@@ -1114,6 +1190,10 @@ namespace CosmosDBClient
 
                 // メモリ最適化
                 OptimizeMemoryUsage();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ShowCanceledEmptyResults();
             }
             catch (Exception ex)
             {
@@ -1132,17 +1212,98 @@ namespace CosmosDBClient
         /// <param name="message">表示するメッセージ</param>
         private void ShowProgressUI(bool show, string message = "")
         {
+            if (show)
+            {
+                if (_activeOperations++ == 0)
+                {
+                    // 操作開始時の選択を固定し、先行する一覧取得を無効にする。
+                    _metadataSelectionVersion++;
+                    _pendingDatabaseName = cmbBoxDatabaseName.Text;
+                    _pendingContainerName = cmbBoxContainerName.Text;
+                    _restoreInsertEnabled = buttonInsert.Enabled;
+                    _restoreUpdateEnabled = buttonUpdate.Enabled;
+                    _restoreDeleteEnabled = buttonDelete.Enabled;
+
+                    // 処理単位のキャンセル通知を用意し、ステータスバーの Cancel ボタンを表示する
+                    _operationCancellation = new CancellationTokenSource();
+                    toolStripButtonCancel.Enabled = true;
+                    toolStripButtonCancel.Visible = true;
+                }
+            }
+            else if (_activeOperations > 0)
+            {
+                _activeOperations--;
+                if (_activeOperations == 0)
+                {
+                    // 処理がすべて終わったらキャンセル通知を破棄し、Cancel ボタンを隠す
+                    _operationCancellation = null;
+                    toolStripButtonCancel.Visible = false;
+                }
+            }
+
+            var isBusy = _activeOperations > 0;
+            cmbBoxConnectionProfile.Enabled = !isBusy;
+            buttonManageProfiles.Enabled = !isBusy;
+            cmbBoxDatabaseName.Enabled = !isBusy;
+            cmbBoxContainerName.Enabled = !isBusy;
+            buttonLoadData.Enabled = !isBusy && !string.IsNullOrWhiteSpace(textBoxConnectionString.Text);
+            if (isBusy)
+            {
+                // ページ移動や別の書込みが進行中の処理を追い越さないようにする。
+                _restoreInsertEnabled |= buttonInsert.Enabled;
+                _restoreUpdateEnabled |= buttonUpdate.Enabled;
+                _restoreDeleteEnabled |= buttonDelete.Enabled;
+                buttonInsert.Enabled = false;
+                buttonUpdate.Enabled = false;
+                buttonDelete.Enabled = false;
+                buttonPrevPage.Enabled = false;
+                buttonNextPage.Enabled = false;
+            }
+            else
+            {
+                buttonInsert.Enabled |= _restoreInsertEnabled;
+                buttonUpdate.Enabled |= _restoreUpdateEnabled;
+                buttonDelete.Enabled |= _restoreDeleteEnabled;
+                UpdatePagingButtons();
+            }
+
             // ステータスバーに進捗を表示
             if (show)
             {
                 toolStripStatusLabel1.Text = message;
                 Cursor = Cursors.WaitCursor;
             }
-            else
+            else if (!isBusy)
             {
                 // RU等のステータス情報が既に設定されている場合は上書きしない
                 Cursor = Cursors.Default;
             }
+        }
+
+        /// <summary>
+        /// 実行中の処理のキャンセル通知を取得する（処理中でなければキャンセルされない通知）
+        /// </summary>
+        private CancellationToken OperationCancellationToken => _operationCancellation?.Token ?? CancellationToken.None;
+
+        /// <summary>
+        /// 実行中の処理がキャンセル済みの場合、後続の処理（削除後の再取得など）を個別にキャンセルできるよう新しいキャンセル通知へ切り替える
+        /// </summary>
+        private void RenewOperationCancellationIfCanceled()
+        {
+            if (_operationCancellation != null && _operationCancellation.IsCancellationRequested)
+            {
+                _operationCancellation = new CancellationTokenSource();
+                toolStripButtonCancel.Enabled = true;
+            }
+        }
+
+        /// <summary>
+        /// 検索結果の取得がキャンセルされたとき、途中までの結果を残さないようグリッドを空にする
+        /// </summary>
+        private void ShowCanceledEmptyResults()
+        {
+            ClearConnectionResults();
+            toolStripStatusLabel1.Text = "Canceled.";
         }
 
         /// <summary>
@@ -1172,8 +1333,9 @@ namespace CosmosDBClient
         /// </summary>
         /// <param name="query">実行するクエリ文字列</param>
         /// <param name="batchSize">1 回の取得で読み込む件数</param>
+        /// <param name="cancellationToken">キャンセル通知（キャンセル時は OperationCanceledException を送出する）</param>
         /// <returns>グリッド更新処理の完了を表す Task</returns>
-        private async Task UpdateVirtualDataGridView(string query, int batchSize = 1000)
+        private async Task UpdateVirtualDataGridView(string query, int batchSize = 1000, CancellationToken cancellationToken = default)
         {
             var stopwatch = new Stopwatch();
             stopwatch.Start();
@@ -1194,7 +1356,7 @@ namespace CosmosDBClient
 
                 while (queryResultSetIterator.HasMoreResults)
                 {
-                    var currentResultSet = await queryResultSetIterator.ReadNextAsync();
+                    var currentResultSet = await queryResultSetIterator.ReadNextAsync(cancellationToken);
                     batchCount++;
                     totalRequestCharge += currentResultSet.RequestCharge;
                     totalItems += currentResultSet.Count;
@@ -1267,6 +1429,12 @@ namespace CosmosDBClient
                 UpdateStatusStrip(totalRequestCharge, totalItems, batchCount, stopwatch.ElapsedMilliseconds);
                 UpdateDetailsPane();
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // キャンセルはエラー表示せず、呼び出し元へ伝える
+                stopwatch.Stop();
+                throw;
+            }
             catch (Exception ex)
             {
                 MessageBox.Show(ex.Message, "Error");
@@ -1331,11 +1499,12 @@ namespace CosmosDBClient
         /// <summary>
         /// Cosmos DB からデータを取得し、DataGridView に表示する
         /// </summary>
+        /// <param name="cancellationToken">キャンセル通知（キャンセル時は OperationCanceledException を送出する）</param>
         /// <returns>非同期の Task</returns>
-        private async Task UpdateDatagridView()
+        private async Task UpdateDatagridView(CancellationToken cancellationToken = default)
         {
             var query = BuildQuery(GetCurrentQueryText(), GetMaxItemCount());
-            var result = await _cosmosDBService.FetchDataWithStatusAsync(query, GetMaxItemCount());
+            var result = await _cosmosDBService.FetchDataWithStatusAsync(query, GetMaxItemCount(), cancellationToken);
             _currentQueryMetrics = result.QueryMetricsPerPartition;
 
             if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
@@ -1678,20 +1847,7 @@ namespace CosmosDBClient
             if (_virtualModeEnabled && _virtualDataTable != null && rowIndex < _virtualDataTable.Rows.Count)
             {
                 // 仮想モードの場合はDataTableから直接データを取得（効率的）
-                var dataRow = _virtualDataTable.Rows[rowIndex];
-
-                foreach (var columnName in _columnNames)
-                {
-                    var value = dataRow[columnName];
-                    if (value is DBNull)
-                    {
-                        jsonObject[columnName] = null;
-                    }
-                    else
-                    {
-                        jsonObject[columnName] = TryParseJson(value.ToString());
-                    }
-                }
+                return BuildJsonObjectFromDataRow(_virtualDataTable.Rows[rowIndex], _columnNames);
             }
             else
             {
@@ -1700,6 +1856,32 @@ namespace CosmosDBClient
                 {
                     var item = dataGridViewResults.Rows[rowIndex].Cells[column.Index].Value?.ToString() ?? string.Empty;
                     jsonObject[column.HeaderText] = TryParseJson(item);
+                }
+            }
+
+            return jsonObject;
+        }
+
+        /// <summary>
+        /// DataTable の行からJSONオブジェクトを構築
+        /// </summary>
+        /// <param name="dataRow">対象行</param>
+        /// <param name="columnNames">出力する列名</param>
+        /// <returns>構築されたJSONオブジェクト</returns>
+        private JObject BuildJsonObjectFromDataRow(DataRow dataRow, IReadOnlyList<string> columnNames)
+        {
+            var jsonObject = new JObject();
+
+            foreach (var columnName in columnNames)
+            {
+                var value = dataRow[columnName];
+                if (value is DBNull)
+                {
+                    jsonObject[columnName] = null;
+                }
+                else
+                {
+                    jsonObject[columnName] = TryParseJson(value.ToString());
                 }
             }
 
@@ -2060,15 +2242,26 @@ namespace CosmosDBClient
         /// <param name="preferredContainerName">優先して選択する Container 名</param>
         private async Task LoadDatabasesIntoComboBoxAsync(string preferredDatabaseName = null, string preferredContainerName = null)
         {
+            var selectionVersion = ++_metadataSelectionVersion;
+            var connectionString = textBoxConnectionString.Text;
+            var initialContainerName = cmbBoxContainerName.Text;
+            _pendingDatabaseName = preferredDatabaseName ?? cmbBoxDatabaseName.Text;
             try
             {
-                if (string.IsNullOrWhiteSpace(textBoxConnectionString.Text))
+                if (string.IsNullOrWhiteSpace(connectionString))
                 {
+                    cmbBoxDatabaseName.Items.Clear();
+                    cmbBoxDatabaseName.Text = string.Empty;
+                    ClearContainerSelectionAndSettings();
                     return;
                 }
 
-                var metadataService = new CosmosDBService(textBoxConnectionString.Text);
+                var metadataService = new CosmosDBService(connectionString);
                 var databaseNames = await metadataService.GetDatabaseNamesAsync();
+                if (!IsCurrentMetadataSelection(selectionVersion, connectionString))
+                {
+                    return;
+                }
                 var selectedDatabaseName = ResolvePreferredSelection(databaseNames, preferredDatabaseName);
 
                 _suppressMetadataSelectionEvents = true;
@@ -2095,11 +2288,25 @@ namespace CosmosDBClient
                     _suppressMetadataSelectionEvents = false;
                 }
 
-                await LoadContainersIntoComboBoxAsync(cmbBoxDatabaseName.Text, preferredContainerName);
+                var targetContainerName = string.Equals(initialContainerName, cmbBoxContainerName.Text, StringComparison.Ordinal)
+                    ? preferredContainerName : cmbBoxContainerName.Text;
+                await LoadContainersIntoComboBoxAsync(cmbBoxDatabaseName.Text, targetContainerName);
             }
             catch (Exception ex)
             {
+                if (!IsCurrentMetadataSelection(selectionVersion, connectionString))
+                {
+                    return;
+                }
+                ClearContainerSelectionAndSettings();
                 MessageBox.Show(ex.Message, "Error");
+            }
+            finally
+            {
+                if (IsCurrentMetadataSelection(selectionVersion, connectionString))
+                {
+                    buttonLoadData.Enabled = !string.IsNullOrWhiteSpace(connectionString);
+                }
             }
         }
 
@@ -2110,6 +2317,16 @@ namespace CosmosDBClient
         /// <param name="preferredContainerName">優先して選択する Container 名</param>
         private async Task LoadContainersIntoComboBoxAsync(string databaseId, string preferredContainerName = null)
         {
+            var selectionVersion = ++_metadataSelectionVersion;
+            var connectionString = textBoxConnectionString.Text;
+            var initialContainerName = cmbBoxContainerName.Text;
+            _pendingDatabaseName = databaseId;
+            if (_cosmosDBService != null &&
+                !string.Equals(_cosmosDBService.CosmosDatabase?.Id, databaseId, StringComparison.Ordinal))
+            {
+                _cosmosDBService = null;
+                ClearConnectionResults();
+            }
             try
             {
                 if (string.IsNullOrWhiteSpace(databaseId))
@@ -2119,19 +2336,26 @@ namespace CosmosDBClient
                     return;
                 }
 
-                var connectionString = textBoxConnectionString.Text;
                 var targetDatabaseId = databaseId;
                 var cosmosDBService = await Task.Run(() => new CosmosDBService(connectionString, targetDatabaseId, null));
 
-                if (!string.Equals(connectionString, textBoxConnectionString.Text, StringComparison.Ordinal) ||
+                if (!IsCurrentMetadataSelection(selectionVersion, connectionString) ||
+                    !string.Equals(targetDatabaseId, cmbBoxDatabaseName.Text, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                var containerNames = await cosmosDBService.GetContainerNamesAsync();
+                if (!IsCurrentMetadataSelection(selectionVersion, connectionString) ||
                     !string.Equals(targetDatabaseId, cmbBoxDatabaseName.Text, StringComparison.Ordinal))
                 {
                     return;
                 }
 
                 _cosmosDBService = cosmosDBService;
-                var containerNames = await _cosmosDBService.GetContainerNamesAsync();
-                var selectedContainerName = ResolvePreferredSelection(containerNames, preferredContainerName);
+                var targetContainerName = string.Equals(initialContainerName, cmbBoxContainerName.Text, StringComparison.Ordinal)
+                    ? preferredContainerName : cmbBoxContainerName.Text;
+                var selectedContainerName = ResolvePreferredSelection(containerNames, targetContainerName);
 
                 _suppressMetadataSelectionEvents = true;
                 try
@@ -2161,8 +2385,33 @@ namespace CosmosDBClient
             }
             catch (Exception ex)
             {
+                if (!IsCurrentMetadataSelection(selectionVersion, connectionString) ||
+                    !string.Equals(databaseId, cmbBoxDatabaseName.Text, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                ClearContainerSelectionAndSettings();
                 MessageBox.Show(ex.Message, "Error");
             }
+            finally
+            {
+                if (IsCurrentMetadataSelection(selectionVersion, connectionString))
+                {
+                    buttonLoadData.Enabled = !string.IsNullOrWhiteSpace(connectionString);
+                }
+            }
+        }
+
+        /// <summary>
+        /// 一覧取得を開始した時点の接続先と選択状態が現在も有効か判定する
+        /// </summary>
+        /// <param name="selectionVersion">取得開始時の選択状態の世代</param>
+        /// <param name="connectionString">取得開始時の接続文字列</param>
+        /// <returns>現在の選択状態に対する取得の場合は true</returns>
+        private bool IsCurrentMetadataSelection(int selectionVersion, string connectionString)
+        {
+            return !IsDisposed && !Disposing && selectionVersion == _metadataSelectionVersion &&
+                string.Equals(connectionString, textBoxConnectionString.Text, StringComparison.Ordinal);
         }
 
         /// <summary>
@@ -2188,6 +2437,7 @@ namespace CosmosDBClient
         {
             var cosmosDBService = _cosmosDBService;
             var selectedContainerName = cmbBoxContainerName.Text;
+            _pendingContainerName = selectedContainerName;
 
             if (cosmosDBService == null || string.IsNullOrWhiteSpace(selectedContainerName))
             {
@@ -2195,11 +2445,32 @@ namespace CosmosDBClient
                 return;
             }
 
+            var selectionVersion = ++_metadataSelectionVersion;
+            var connectionString = textBoxConnectionString.Text;
+            if (!string.Equals(cosmosDBService.CosmosContainer?.Id, selectedContainerName, StringComparison.Ordinal))
+            {
+                ClearConnectionResults();
+            }
+
             try
             {
-                await Task.Run(() => cosmosDBService.SetContainerByName(selectedContainerName));
+                await _containerSelectionLock.WaitAsync();
+                try
+                {
+                    if (!IsCurrentMetadataSelection(selectionVersion, connectionString) ||
+                        !ReferenceEquals(cosmosDBService, _cosmosDBService))
+                    {
+                        return;
+                    }
+                    await Task.Run(() => cosmosDBService.SetContainerByName(selectedContainerName));
+                }
+                finally
+                {
+                    _containerSelectionLock.Release();
+                }
 
-                if (!ReferenceEquals(cosmosDBService, _cosmosDBService) ||
+                if (!IsCurrentMetadataSelection(selectionVersion, connectionString) ||
+                    !ReferenceEquals(cosmosDBService, _cosmosDBService) ||
                     !string.Equals(selectedContainerName, cmbBoxContainerName.Text, StringComparison.Ordinal))
                 {
                     return;
@@ -2209,7 +2480,8 @@ namespace CosmosDBClient
             }
             catch (Exception ex)
             {
-                if (!ReferenceEquals(cosmosDBService, _cosmosDBService) ||
+                if (!IsCurrentMetadataSelection(selectionVersion, connectionString) ||
+                    !ReferenceEquals(cosmosDBService, _cosmosDBService) ||
                     !string.Equals(selectedContainerName, cmbBoxContainerName.Text, StringComparison.Ordinal))
                 {
                     return;
@@ -2217,6 +2489,13 @@ namespace CosmosDBClient
 
                 ClearContainerSettings();
                 MessageBox.Show(ex.Message, "Error");
+            }
+            finally
+            {
+                if (IsCurrentMetadataSelection(selectionVersion, connectionString))
+                {
+                    buttonLoadData.Enabled = !string.IsNullOrWhiteSpace(connectionString);
+                }
             }
         }
 
@@ -2277,9 +2556,25 @@ namespace CosmosDBClient
         /// </summary>
         private async Task DisplayContainerSettingsAsync()
         {
+            var selectionVersion = _metadataSelectionVersion;
+            var connectionString = textBoxConnectionString.Text;
+            var cosmosDBService = _cosmosDBService;
+            var container = cosmosDBService?.CosmosContainer;
+            if (container == null)
+            {
+                ClearContainerSettings();
+                return;
+            }
+
             try
             {
-                var containerProperties = await _cosmosDBService.GetContainerPropertiesAsync();
+                var containerProperties = await cosmosDBService.GetContainerPropertiesAsync();
+                if (!IsCurrentMetadataSelection(selectionVersion, connectionString) ||
+                    !ReferenceEquals(cosmosDBService, _cosmosDBService) ||
+                    !ReferenceEquals(container, cosmosDBService.CosmosContainer))
+                {
+                    return;
+                }
                 _partitionKeyColumnNames = new HashSet<string>(containerProperties.PartitionKeyPaths.Select(p => p.Trim('/')), StringComparer.Ordinal);
 
                 foreach (TabPage tab in tabControl1.TabPages)
@@ -2345,6 +2640,12 @@ namespace CosmosDBClient
             }
             catch (Exception ex)
             {
+                if (!IsCurrentMetadataSelection(selectionVersion, connectionString) ||
+                    !ReferenceEquals(cosmosDBService, _cosmosDBService) ||
+                    !ReferenceEquals(container, cosmosDBService.CosmosContainer))
+                {
+                    return;
+                }
                 MessageBox.Show(ex.Message, "Error");
             }
         }
@@ -2376,6 +2677,12 @@ namespace CosmosDBClient
         /// <param name="e">イベントデータ</param>
         private async void buttonUpdate_Click(object sender, EventArgs e)
         {
+            var cosmosDBService = _cosmosDBService;
+            if (cosmosDBService == null)
+            {
+                return;
+            }
+
             if (_modifiedRows.Count == 0)
             {
                 var selectedRows = dataGridViewResults.SelectedRows;
@@ -2403,6 +2710,15 @@ namespace CosmosDBClient
                     return;
                 }
 
+                if (!ReferenceEquals(cosmosDBService, _cosmosDBService))
+                {
+                    return;
+                }
+
+                ShowProgressUI(true, "Updating data...");
+                var noChangeCancellationToken = OperationCancellationToken;
+                var noChangeCanceled = false;
+
                 var noChangeSuccessCount = 0;
                 var noChangeErrorCount = 0;
                 var noChangeTotalRequestCharge = 0.0;
@@ -2412,13 +2728,23 @@ namespace CosmosDBClient
                 {
                     foreach (DataGridViewRow row in selectedRows)
                     {
+                        if (noChangeCancellationToken.IsCancellationRequested)
+                        {
+                            noChangeCanceled = true;
+                            break;
+                        }
+
                         try
                         {
                             var jsonObject = BuildJsonObjectFromRow(row.Index);
-                            var partitionKey = await _cosmosDBService.ResolvePartitionKeyAsync(jsonObject);
-                            var response = await _cosmosDBService.UpsertItemAsync(jsonObject, partitionKey);
+                            var response = await UpsertRowAsync(cosmosDBService, jsonObject, noChangeCancellationToken);
                             noChangeTotalRequestCharge += response.RequestCharge;
                             noChangeSuccessCount++;
+                        }
+                        catch (OperationCanceledException) when (noChangeCancellationToken.IsCancellationRequested)
+                        {
+                            noChangeCanceled = true;
+                            break;
                         }
                         catch (Exception ex)
                         {
@@ -2427,7 +2753,7 @@ namespace CosmosDBClient
                         }
                     }
 
-                    var noChangeMessage = $"Update completed!\n\nSuccess: {noChangeSuccessCount} records\nFailed: {noChangeErrorCount} records\nTotal request charge: {noChangeTotalRequestCharge:F2}";
+                    var noChangeMessage = (noChangeCanceled ? "Update canceled.\n\n" : "Update completed!\n\n") + $"Success: {noChangeSuccessCount} records\nFailed: {noChangeErrorCount} records\nTotal request charge: {noChangeTotalRequestCharge:F2}";
 
                     if (noChangeErrorMessages.Count > 0)
                     {
@@ -2443,6 +2769,10 @@ namespace CosmosDBClient
                 catch (Exception ex)
                 {
                     MessageBox.Show($"Error occurred during update process: {ex.Message}", "Error");
+                }
+                finally
+                {
+                    ShowProgressUI(false);
                 }
 
                 return;
@@ -2460,6 +2790,17 @@ namespace CosmosDBClient
                 return;
             }
 
+            if (!ReferenceEquals(cosmosDBService, _cosmosDBService))
+            {
+                return;
+            }
+
+            ShowProgressUI(true, "Updating data...");
+            var cancellationToken = OperationCancellationToken;
+            var canceled = false;
+            var refreshing = false;
+            var updatedRowIndexes = new List<int>();
+
             var successCount = 0;
             var errorCount = 0;
             var totalRequestCharge = 0.0;
@@ -2469,6 +2810,12 @@ namespace CosmosDBClient
             {
                 foreach (var rowIndex in _modifiedRows.ToList())
                 {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        canceled = true;
+                        break;
+                    }
+
                     try
                     {
                         // JSONオブジェクトを行データから構築
@@ -2478,12 +2825,16 @@ namespace CosmosDBClient
                         var id = jsonObject["id"]?.ToString();
 
                         // PartitionKeyを自動的に解決して取得
-                        var partitionKey = await _cosmosDBService.ResolvePartitionKeyAsync(jsonObject);
-
                         // Cosmos DBにUpsert処理を実行
-                        var response = await _cosmosDBService.UpsertItemAsync(jsonObject, partitionKey);
+                        var response = await UpsertRowAsync(cosmosDBService, jsonObject, cancellationToken);
                         totalRequestCharge += response.RequestCharge;
                         successCount++;
+                        updatedRowIndexes.Add(rowIndex);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        canceled = true;
+                        break;
                     }
                     catch (Exception ex)
                     {
@@ -2492,7 +2843,7 @@ namespace CosmosDBClient
                     }
                 }
 
-                var message = $"Update completed!\n\nSuccess: {successCount} records\nFailed: {errorCount} records\nTotal request charge: {totalRequestCharge:F2}";
+                var message = (canceled ? "Update canceled.\n\n" : "Update completed!\n\n") + $"Success: {successCount} records\nFailed: {errorCount} records\nTotal request charge: {totalRequestCharge:F2}";
 
                 if (errorMessages.Count > 0)
                 {
@@ -2505,16 +2856,48 @@ namespace CosmosDBClient
 
                 MessageBox.Show(message, "Update Result");
 
-                if (successCount > 0)
+                if (canceled)
+                {
+                    // 未処理の行の編集内容を失わないよう再取得はせず、更新済みの行だけ変更マークを外す
+                    foreach (var rowIndex in updatedRowIndexes)
+                    {
+                        _modifiedRows.Remove(rowIndex);
+                        _modifiedCells.RemoveWhere(cell => cell.Row == rowIndex);
+                    }
+                    dataGridViewResults.Invalidate();
+                }
+                else if (successCount > 0)
                 {
                     ClearModificationMarks();
-                    await UpdateDatagridView();
+                    refreshing = true;
+                    await UpdateDatagridView(cancellationToken);
                 }
+            }
+            catch (OperationCanceledException) when (refreshing && cancellationToken.IsCancellationRequested)
+            {
+                ShowCanceledEmptyResults();
             }
             catch (Exception ex)
             {
                 MessageBox.Show($"Error occurred during update process: {ex.Message}", "Error");
             }
+            finally
+            {
+                ShowProgressUI(false);
+            }
+        }
+
+        /// <summary>
+        /// 操作開始時の接続先でパーティションキーを解決して更新する
+        /// </summary>
+        /// <param name="cosmosDBService">操作開始時の接続先</param>
+        /// <param name="jsonObject">更新するレコード</param>
+        /// <param name="cancellationToken">キャンセル通知</param>
+        /// <returns>更新の結果</returns>
+        private static async Task<ItemResponse<JObject>> UpsertRowAsync(CosmosDBService cosmosDBService, JObject jsonObject, CancellationToken cancellationToken)
+        {
+            var partitionKey = await cosmosDBService.ResolvePartitionKeyAsync(jsonObject);
+            return await cosmosDBService.UpsertItemAsync(jsonObject, partitionKey, cancellationToken);
         }
 
         /// <summary>
@@ -2534,6 +2917,12 @@ namespace CosmosDBClient
         /// <returns>削除処理の完了を表す Task</returns>
         private async Task Delete()
         {
+            var cosmosDBService = _cosmosDBService;
+            if (cosmosDBService == null)
+            {
+                return;
+            }
+
             DialogResult result = MessageBox.Show(
                 "Do you want to delete your records?",
                 "Info",
@@ -2559,26 +2948,52 @@ namespace CosmosDBClient
                 return;
             }
 
+            if (!ReferenceEquals(cosmosDBService, _cosmosDBService))
+            {
+                return;
+            }
+
+            ShowProgressUI(true, "Deleting data...");
+            var cancellationToken = OperationCancellationToken;
+            var refreshing = false;
+
             try
             {
                 // JSONオブジェクトからidを取得
                 var id = jsonObject["id"].ToString();
 
                 // PartitionKeyを自動的に解決して取得
-                var partitionKey = await _cosmosDBService.ResolvePartitionKeyAsync(jsonObject);
+                var partitionKey = await cosmosDBService.ResolvePartitionKeyAsync(jsonObject);
 
                 // PartitionKeyに対応するキー項目を取得
-                string partitionKeyInfo = await _cosmosDBService.GetPartitionKeyValuesAsync(jsonObject);
+                string partitionKeyInfo = await cosmosDBService.GetPartitionKeyValuesAsync(jsonObject);
 
-                var response = await _cosmosDBService.DeleteItemAsync<object>(id, partitionKey);
+                var response = await cosmosDBService.DeleteItemAsync<object>(id, partitionKey, cancellationToken);
 
                 var message = $"Delete successful!\n\nId:{id}\nPartitionKey:\n{partitionKeyInfo}\n\nRequest charge:{response.RequestCharge}";
                 MessageBox.Show(message, "Info");
-                await UpdateDatagridView();
+                refreshing = true;
+                await UpdateDatagridView(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                if (refreshing)
+                {
+                    // 削除済みの行が残らないよう、再取得の途中で止めた場合はグリッドを空にする
+                    ShowCanceledEmptyResults();
+                }
+                else
+                {
+                    toolStripStatusLabel1.Text = "Canceled.";
+                }
             }
             catch (Exception ex)
             {
                 MessageBox.Show(ex.Message, "Error");
+            }
+            finally
+            {
+                ShowProgressUI(false);
             }
         }
 
@@ -2589,8 +3004,20 @@ namespace CosmosDBClient
         /// <param name="e">イベントデータ</param>
         private async void buttonInsert_Click(object sender, EventArgs e)
         {
-            var formInsert = new FormInsert(_cosmosDBService, _jsonData.Text);
-            formInsert.FormClosed += async (s, args) => await UpdateDatagridView();
+            var cosmosDBService = _cosmosDBService;
+            if (cosmosDBService == null)
+            {
+                return;
+            }
+
+            var formInsert = new FormInsert(cosmosDBService, _jsonData.Text);
+            formInsert.FormClosed += async (s, args) =>
+            {
+                if (ReferenceEquals(cosmosDBService, _cosmosDBService))
+                {
+                    await UpdateDatagridView();
+                }
+            };
             formInsert.Show(this);
         }
 
@@ -2762,6 +3189,12 @@ namespace CosmosDBClient
         {
             if (e.KeyCode == Keys.Delete)
             {
+                // 検索や削除などの処理中は一括削除を開始しない
+                if (_activeOperations > 0)
+                {
+                    return;
+                }
+
                 var selectedRows = dataGridViewResults.SelectedRows;
 
                 if (selectedRows.Count > 0)
@@ -2772,12 +3205,36 @@ namespace CosmosDBClient
         }
 
         /// <summary>
+        /// 実行中の処理（検索、ページ移動、更新、削除）のキャンセルボタンクリックイベント
+        /// </summary>
+        /// <param name="sender">イベントの送信元オブジェクト</param>
+        /// <param name="e">イベントデータ</param>
+        private void toolStripButtonCancel_Click(object sender, EventArgs e)
+        {
+            if (_operationCancellation == null || _operationCancellation.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _operationCancellation.Cancel();
+            toolStripButtonCancel.Enabled = false;
+            toolStripStatusLabel1.Text = "Canceling...";
+        }
+
+        /// <summary>
         /// 選択された行に対応するレコードを並列に削除する
+        /// 429 (Too Many Requests) を受けても待機して継続し、キャンセルボタンで中断できる
         /// </summary>
         /// <param name="selectedRows">選択行</param>
         /// <returns>削除処理の完了を表す Task</returns>
         private async Task DeleteSelectedRows(DataGridViewSelectedRowCollection selectedRows)
         {
+            var cosmosDBService = _cosmosDBService;
+            if (cosmosDBService == null)
+            {
+                return;
+            }
+
             // 削除確認ダイアログを表示
             DialogResult result = MessageBox.Show(
                 $"Do you want to delete the selected records? Count:{selectedRows.Count}",
@@ -2791,91 +3248,162 @@ namespace CosmosDBClient
                 return;
             }
 
+            if (!ReferenceEquals(cosmosDBService, _cosmosDBService) || _activeOperations > 0)
+            {
+                return;
+            }
+
+            // 削除対象を開始時点で確定する（削除中の並べ替えやフィルタで対象がずれないようにする）
+            var targetRows = new List<DataRow>(selectedRows.Count);
+            var targetJsonObjects = new List<JObject>();
+            var useDataRows = _virtualModeEnabled && _virtualDataTable != null && _columnNames != null;
+            var columnNames = useDataRows ? _columnNames.ToList() : null;
+            foreach (DataGridViewRow row in selectedRows)
+            {
+                if (useDataRows)
+                {
+                    if (row.Index < _virtualDataTable.Rows.Count)
+                    {
+                        targetRows.Add(_virtualDataTable.Rows[row.Index]);
+                    }
+                }
+                else
+                {
+                    targetJsonObjects.Add(BuildJsonObjectFromRow(row.Index));
+                }
+            }
+            var totalCount = useDataRows ? targetRows.Count : targetJsonObjects.Count;
+
+            ShowProgressUI(true, "Deleting data...");
+            var cancellationToken = OperationCancellationToken;
+
             // タイマーを開始
             var stopwatch = new Stopwatch();
             stopwatch.Start();
 
             var deletedIds = new List<string>();
             int deletedCount = 0;
+            int failedCount = 0;
+            int throttledCount = 0;
+            string firstErrorMessage = null;
+
+            // 進捗をリアルタイムに表示する
+            using var progressTimer = new System.Windows.Forms.Timer { Interval = 200 };
+            progressTimer.Tick += (s, args) =>
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                toolStripStatusLabel1.Text =
+                    $"Deleting data... {Volatile.Read(ref deletedCount) + Volatile.Read(ref failedCount)}/{totalCount}" +
+                    $" (Deleted: {Volatile.Read(ref deletedCount)}, Failed: {Volatile.Read(ref failedCount)}, 429 retries: {Volatile.Read(ref throttledCount)})";
+            };
+            progressTimer.Start();
 
             try
             {
                 dataGridViewResults.ReadOnly = true;
-                dataGridViewResults.SuspendLayout();
+
+                // パーティションキーのパスは一度だけ取得する（行ごとのコンテナ情報取得による 429 を防ぐ）
+                var partitionKeyPaths = await cosmosDBService.GetPartitionKeyPathsAsync();
 
                 var tasks = new List<Task>();
                 var maxDegreeOfParallelism = Environment.ProcessorCount;
-                var semaphore = new SemaphoreSlim(maxDegreeOfParallelism);
+                using var semaphore = new SemaphoreSlim(maxDegreeOfParallelism);
 
-                // 選択行のインデックスをコピー (削除後も元のインデックスを保持するため)
-                var rowIndexes = new List<int>();
-                foreach (DataGridViewRow row in selectedRows)
+                try
                 {
-                    rowIndexes.Add(row.Index);
-                }
-
-                // 降順でソート（インデックスの大きい行から削除して、インデックスのズレを防ぐ）
-                rowIndexes.Sort((a, b) => b.CompareTo(a));
-
-                foreach (var rowIndex in rowIndexes)
-                {
-                    await semaphore.WaitAsync();
-                    tasks.Add(Task.Run(async () =>
+                    for (var i = 0; i < totalCount; i++)
                     {
-                        try
-                        {
-                            JObject jsonObject = BuildJsonObjectFromRow(rowIndex);
+                        await semaphore.WaitAsync(cancellationToken);
 
-                            var id = jsonObject["id"]?.ToString();
-                            if (!string.IsNullOrEmpty(id))
+                        var targetRow = useDataRows ? targetRows[i] : null;
+                        var targetJsonObject = useDataRows ? null : targetJsonObjects[i];
+                        tasks.Add(Task.Run(async () =>
+                        {
+                            try
                             {
+                                cancellationToken.ThrowIfCancellationRequested();
+
+                                var jsonObject = targetJsonObject ?? BuildJsonObjectFromDataRow(targetRow, columnNames);
+                                var id = jsonObject["id"]?.ToString();
+                                if (string.IsNullOrEmpty(id))
+                                {
+                                    throw new InvalidOperationException("The id of the record could not be found.");
+                                }
+
+                                var partitionKey = cosmosDBService.BuildPartitionKey(jsonObject, partitionKeyPaths);
+                                await cosmosDBService.DeleteItemWithThrottlingRetryAsync(
+                                    id,
+                                    partitionKey,
+                                    () => Interlocked.Increment(ref throttledCount),
+                                    cancellationToken);
+
                                 lock (deletedIds)
                                 {
                                     deletedIds.Add($"id:{id}");
                                 }
+
+                                // 削除件数をカウント
+                                Interlocked.Increment(ref deletedCount);
                             }
-
-                            await DeleteRow(jsonObject);
-
-                            // 削除件数をカウント
-                            Interlocked.Increment(ref deletedCount);
-                        }
-                        finally
-                        {
-                            semaphore.Release();
-                        }
-                    }));
+                            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                            {
+                                // キャンセル時は未完了の削除を数えない
+                            }
+                            catch (Exception ex)
+                            {
+                                Interlocked.Increment(ref failedCount);
+                                Interlocked.CompareExchange(ref firstErrorMessage, ex.Message, null);
+                            }
+                            finally
+                            {
+                                semaphore.Release();
+                            }
+                        }));
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // キャンセル後は新しい削除を開始しない
                 }
 
+                // 開始済みの削除の完了（またはキャンセル）を待つ
                 await Task.WhenAll(tasks);
-
-                // 仮想モードの場合は、キャッシュされたDataTableからも削除
-                if (_virtualModeEnabled && _virtualDataTable != null)
-                {
-                    // UI更新を最小限にするため一度だけUpdateDatagridViewを呼ぶ
-                    await UpdateDatagridView();
-                }
-                else
-                {
-                    // 通常モードの場合は従来通りの更新
-                    await UpdateDatagridView();
-                }
-
-                // タイマーを停止
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // パーティションキー取得中のキャンセル
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Increment(ref failedCount);
+                Interlocked.CompareExchange(ref firstErrorMessage, ex.Message, null);
+            }
+            finally
+            {
+                progressTimer.Stop();
                 stopwatch.Stop();
+                // 読み取り専用のまま再取得すると全列が読み取り専用列として扱われ、グレー表示になるため先に解除する
+                dataGridViewResults.ReadOnly = false;
+            }
 
-                var message = $"Finish! Elapsed: {stopwatch.ElapsedMilliseconds / 1000.0:F2}s - Deleted: {deletedCount} records\n";
-                // 削除したIDをメッセージボックスで表示
-                if (deletedIds.Count > 10)
-                {
-                    message += $"Deleted ID Count: {deletedIds.Count}";
-                }
-                else if (deletedIds.Count > 0)
-                {
-                    message += $"Deleted IDs:\n{string.Join("\n", deletedIds)}";
-                }
+            // 再取得のキャンセルを削除のキャンセルと区別するため、削除を止めたかどうかを先に確定する
+            var deleteCanceled = cancellationToken.IsCancellationRequested;
 
-                MessageBox.Show(message, "Info");
+            try
+            {
+                // 途中で中断・失敗した場合も削除済みのレコードが残らないよう、メッセージ表示前にグリッドを更新する
+                if (ReferenceEquals(cosmosDBService, _cosmosDBService))
+                {
+                    // 削除を止めた場合も、再取得は改めてキャンセルできるようにする
+                    RenewOperationCancellationIfCanceled();
+
+                    // 検索時と同じ方法（ページングモードなら 1 ページ目）で読み直し、最大行数分の一括取得を避ける
+                    await LoadDataAsync();
+                }
             }
             catch (Exception ex)
             {
@@ -2883,26 +3411,32 @@ namespace CosmosDBClient
             }
             finally
             {
-                dataGridViewResults.ResumeLayout();
-                dataGridViewResults.ReadOnly = false;
+                // 再取得が終わるまでは次の一括削除を受け付けない（処理中の判定は ShowProgressUI で管理する）
+                ShowProgressUI(false);
             }
-        }
 
-        /// <summary>
-        /// 指定した JSON オブジェクトに対応する 1 行分のレコードを削除する
-        /// </summary>
-        /// <param name="jsonObject">削除対象レコードを表す JSON オブジェクト</param>
-        /// <returns>削除処理の完了を表す Task</returns>
-        private async Task DeleteRow(JObject jsonObject)
-        {
-            // JSONオブジェクトからidを取得
-            var id = jsonObject["id"].ToString();
+            var message = deleteCanceled
+                ? $"Canceled. Elapsed: {stopwatch.ElapsedMilliseconds / 1000.0:F2}s - Deleted: {deletedCount} / {totalCount} records\n"
+                : $"Finish! Elapsed: {stopwatch.ElapsedMilliseconds / 1000.0:F2}s - Deleted: {deletedCount} records\n";
+            if (failedCount > 0)
+            {
+                message += $"Failed: {failedCount} records\nError: {firstErrorMessage}\n";
+            }
+            if (throttledCount > 0)
+            {
+                message += $"429 retries: {throttledCount}\n";
+            }
+            // 削除したIDをメッセージボックスで表示
+            if (deletedIds.Count > 10)
+            {
+                message += $"Deleted ID Count: {deletedIds.Count}";
+            }
+            else if (deletedIds.Count > 0)
+            {
+                message += $"Deleted IDs:\n{string.Join("\n", deletedIds)}";
+            }
 
-            // PartitionKeyを自動的に解決して取得
-            var partitionKey = await _cosmosDBService.ResolvePartitionKeyAsync(jsonObject);
-            var partitionKeyInfo = await _cosmosDBService.GetPartitionKeyValuesAsync(jsonObject);
-
-            var response = await _cosmosDBService.DeleteItemAsync<object>(id, partitionKey);
+            MessageBox.Show(message, failedCount > 0 ? "Warning" : "Info");
         }
 
         /// <summary>
@@ -2913,6 +3447,14 @@ namespace CosmosDBClient
         private void checkBoxPagingMode_CheckedChanged(object sender, EventArgs e)
         {
             _isPagingMode = checkBoxPagingMode.Checked && GetMaxItemCount() > GetPageSize();
+            ResetPagingState();
+        }
+
+        /// <summary>
+        /// ページングのキャッシュと表示状態を初期化する
+        /// </summary>
+        private void ResetPagingState()
+        {
             _pageCache.Clear();
             _pageContinuationTokens.Clear();
             _pageRequestCharges.Clear();
@@ -2991,6 +3533,7 @@ namespace CosmosDBClient
             try
             {
                 ShowProgressUI(true, "Loading next page...");
+                var cancellationToken = OperationCancellationToken;
 
                 // 既にキャッシュがあるか確認
                 if (_currentPageIndex + 1 < _pageCache.Count)
@@ -3033,7 +3576,7 @@ namespace CosmosDBClient
                     }
 
                     var query = BuildQuery(GetCurrentQueryText(), GetMaxItemCount());
-                    var result = await _cosmosDBService.FetchDataPageAsync(query, GetPageSize(), continuationToken, _currentPageIndex + 2);
+                    var result = await _cosmosDBService.FetchDataPageAsync(query, GetPageSize(), continuationToken, _currentPageIndex + 2, cancellationToken);
 
                     // ページをキャッシュに追加（サイズ制限付き）
                     AddToPageCache(result.Data.Copy());
@@ -3055,6 +3598,11 @@ namespace CosmosDBClient
 
                 // ボタンの状態を更新
                 UpdatePagingButtons();
+            }
+            catch (OperationCanceledException) when (OperationCancellationToken.IsCancellationRequested)
+            {
+                // 取得前の状態は変更していないため、現在のページの表示をそのまま残す
+                toolStripStatusLabel1.Text = "Canceled.";
             }
             catch (Exception ex)
             {
@@ -3079,7 +3627,7 @@ namespace CosmosDBClient
                 return;
             }
 
-            buttonPrevPage.Enabled = _currentPageIndex > 0;
+            buttonPrevPage.Enabled = _activeOperations == 0 && _currentPageIndex > 0;
 
             // 次へボタンの有効化条件
             bool currentPageCanHaveNextPage = _pageCache.Count <= _currentPageIndex ||
@@ -3088,7 +3636,7 @@ namespace CosmosDBClient
                                 _currentPageIndex < _pageContinuationTokens.Count &&
                                 !string.IsNullOrEmpty(_pageContinuationTokens[_currentPageIndex]);
             bool withinMaxLimit = _totalFetchedDocuments < GetMaxItemCount();
-            buttonNextPage.Enabled = hasMorePages && withinMaxLimit;
+            buttonNextPage.Enabled = _activeOperations == 0 && hasMorePages && withinMaxLimit;
 
             labelPageInfo.Text = $"{_totalFetchedDocuments} / {GetMaxItemCount()}";
         }

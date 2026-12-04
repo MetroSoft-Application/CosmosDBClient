@@ -16,9 +16,11 @@ namespace CosmosDBClient.CosmosDB
         /// </summary>
         public readonly string[] systemColumns = { "id", "_etag", "_rid", "_self", "_attachments", "_ts" };
 
-        private static CosmosClient _cosmosClient;
-        private static string _currentConnectionString;
-        private static bool _bypassProxy = false;
+        private static readonly object _cosmosClientsLock = new object();
+        private static readonly Dictionary<(string ConnectionString, bool BypassProxy), CosmosClient> _cosmosClients = new();
+        private CosmosClient _cosmosClient;
+        private readonly string _currentConnectionString;
+        private bool _bypassProxy;
         private Database _cosmosDatabase;
         private Container _cosmosContainer;
         private RequestOptions _requestOptions;
@@ -90,7 +92,8 @@ namespace CosmosDBClient.CosmosDB
         /// <param name="connectionString">CosmosDBへの接続文字列</param>
         public CosmosDBService(string connectionString)
         {
-            EnsureCosmosClient(connectionString);
+            _currentConnectionString = connectionString;
+            _cosmosClient = CreateCosmosClient(connectionString);
 
             // デフォルトのリクエストオプションを初期化
             _requestOptions = new RequestOptions();
@@ -120,8 +123,6 @@ namespace CosmosDBClient.CosmosDB
             catch (Exception ex) when (!_bypassProxy && IsProxyAuthenticationError(ex))
             {
                 _bypassProxy = true;
-                _cosmosClient?.Dispose();
-                _currentConnectionString = connectionString;
                 _cosmosClient = CreateCosmosClient(connectionString);
                 databaseResponse = _cosmosClient.CreateDatabaseIfNotExistsAsync(databaseName).Result;
             }
@@ -135,44 +136,48 @@ namespace CosmosDBClient.CosmosDB
         }
 
         /// <summary>
-        /// CosmosClient の初期化を保証する
+        /// アプリケーション終了時に共有クライアントを破棄する
         /// </summary>
-        /// <param name="connectionString">CosmosDBへの接続文字列</param>
-        private void EnsureCosmosClient(string connectionString)
+        internal static void DisposeClients()
         {
-            // 接続文字列が変わった場合は CosmosClient を作り直す
-            if (_cosmosClient == null || !string.Equals(_currentConnectionString, connectionString, StringComparison.Ordinal))
+            lock (_cosmosClientsLock)
             {
-                _cosmosClient?.Dispose();
-                _currentConnectionString = connectionString;
-                _cosmosClient = CreateCosmosClient(connectionString);
+                foreach (var client in _cosmosClients.Values)
+                {
+                    client.Dispose();
+                }
+                _cosmosClients.Clear();
             }
         }
 
         /// <summary>
-        /// CosmosClientを生成する（_bypassProxyフラグに応じてプロキシ設定を切り替える）
+        /// 接続文字列とプロキシ設定が一致する CosmosClient を再利用する
         /// </summary>
         /// <param name="connectionString">CosmosDBへの接続文字列</param>
         /// <returns>CosmosClientオブジェクト</returns>
         private CosmosClient CreateCosmosClient(string connectionString)
         {
-            CosmosClientOptions cosmosClientOptions;
-            if (_bypassProxy)
+            lock (_cosmosClientsLock)
             {
-                cosmosClientOptions = new CosmosClientOptions
+                var cacheKey = (connectionString, _bypassProxy);
+                if (_cosmosClients.TryGetValue(cacheKey, out var cachedClient))
                 {
-                    ConnectionMode = ConnectionMode.Gateway,
-                    HttpClientFactory = () => new HttpClient(new HttpClientHandler { UseProxy = false })
-                };
-            }
-            else
-            {
-                cosmosClientOptions = new CosmosClientOptions
+                    return cachedClient;
+                }
+
+                var cosmosClientOptions = new CosmosClientOptions
                 {
                     ConnectionMode = ConnectionMode.Gateway
                 };
+                if (_bypassProxy)
+                {
+                    cosmosClientOptions.HttpClientFactory = () => new HttpClient(new HttpClientHandler { UseProxy = false });
+                }
+
+                var client = new CosmosClient(connectionString, cosmosClientOptions);
+                _cosmosClients.Add(cacheKey, client);
+                return client;
             }
-            return new CosmosClient(connectionString, cosmosClientOptions);
         }
 
         /// <summary>
@@ -257,8 +262,9 @@ namespace CosmosDBClient.CosmosDB
         /// </summary>
         /// <param name="query">実行するクエリ文字列</param>
         /// <param name="maxItemCount">取得する最大アイテム数</param>
+        /// <param name="cancellationToken">キャンセル通知（キャンセル時は OperationCanceledException を送出する）</param>
         /// <returns>データ取得結果を表す FetchDataResult オブジェクト</returns>
-        public async Task<FetchDataResult> FetchDataWithStatusAsync(string query, int maxItemCount)
+        public async Task<FetchDataResult> FetchDataWithStatusAsync(string query, int maxItemCount, CancellationToken cancellationToken = default)
         {
             var dataTable = new DataTable();
             var totalRequestCharge = 0d;
@@ -285,7 +291,7 @@ namespace CosmosDBClient.CosmosDB
                 // 結果の処理
                 while (queryResultSetIterator.HasMoreResults)
                 {
-                    var currentResultSet = await queryResultSetIterator.ReadNextAsync();
+                    var currentResultSet = await queryResultSetIterator.ReadNextAsync(cancellationToken);
 
                     cosmosLatencyMilliseconds += GetCosmosDiagnosticsElapsedMilliseconds(currentResultSet.Diagnostics);
                     queryMetricsPerPartition.AddRange(GetQueryMetricsPerPartitionRecords(currentResultSet.Diagnostics));
@@ -302,6 +308,11 @@ namespace CosmosDBClient.CosmosDB
                         AddRowToDataTable(jsonObject, dataTable);
                     }
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // キャンセルはエラーメッセージにせず、呼び出し元へ伝える
+                throw;
             }
             catch (Exception ex)
             {
@@ -342,8 +353,9 @@ namespace CosmosDBClient.CosmosDB
         /// <param name="pageSize">1ページあたりの最大アイテム数</param>
         /// <param name="continuationToken">前のページから取得したContinuationToken</param>
         /// <param name="currentPageNumber">現在取得するページ番号</param>
+        /// <param name="cancellationToken">キャンセル通知（キャンセル時は OperationCanceledException を送出する）</param>
         /// <returns>データ取得結果を表す FetchDataResult オブジェクト</returns>
-        public async Task<FetchDataResult> FetchDataPageAsync(string query, int pageSize, string continuationToken = null, int currentPageNumber = 1)
+        public async Task<FetchDataResult> FetchDataPageAsync(string query, int pageSize, string continuationToken = null, int currentPageNumber = 1, CancellationToken cancellationToken = default)
         {
             var dataTable = new DataTable();
             var totalRequestCharge = 0d;
@@ -373,7 +385,7 @@ namespace CosmosDBClient.CosmosDB
                 // 指定されたページ件数に達するか、結果を最後まで読み終えるまで取得する。
                 while (queryResultSetIterator.HasMoreResults && dataTable.Rows.Count < requestedPageSize)
                 {
-                    var currentResultSet = await queryResultSetIterator.ReadNextAsync();
+                    var currentResultSet = await queryResultSetIterator.ReadNextAsync(cancellationToken);
 
                     cosmosLatencyMilliseconds += GetCosmosDiagnosticsElapsedMilliseconds(currentResultSet.Diagnostics);
                     queryMetricsPerPartition.AddRange(GetQueryMetricsPerPartitionRecords(currentResultSet.Diagnostics));
@@ -397,6 +409,11 @@ namespace CosmosDBClient.CosmosDB
                 {
                     nextContinuationToken = null;
                 }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // キャンセルはエラーメッセージにせず、呼び出し元へ伝える
+                throw;
             }
             catch (Exception ex)
             {
@@ -681,11 +698,12 @@ namespace CosmosDBClient.CosmosDB
         /// <typeparam name="T">レコードの型</typeparam>
         /// <param name="jsonObject">アップサートするレコード</param>
         /// <param name="partitionKey">パーティションキー</param>
+        /// <param name="cancellationToken">キャンセル通知</param>
         /// <returns>アップサートの結果</returns>
-        public async Task<ItemResponse<T>> UpsertItemAsync<T>(T jsonObject, PartitionKey partitionKey)
+        public async Task<ItemResponse<T>> UpsertItemAsync<T>(T jsonObject, PartitionKey partitionKey, CancellationToken cancellationToken = default)
         {
             var requestOptions = CreateItemRequestOptions();
-            return await _cosmosContainer.UpsertItemAsync(jsonObject, partitionKey, requestOptions);
+            return await _cosmosContainer.UpsertItemAsync(jsonObject, partitionKey, requestOptions, cancellationToken);
         }
 
         /// <summary>
@@ -694,11 +712,43 @@ namespace CosmosDBClient.CosmosDB
         /// <typeparam name="T">レコードの型</typeparam>
         /// <param name="id">削除するアイテムのID</param>
         /// <param name="partitionKey">パーティションキー</param>
+        /// <param name="cancellationToken">キャンセル通知</param>
         /// <returns>削除の結果</returns>
-        public async Task<ItemResponse<T>> DeleteItemAsync<T>(string id, PartitionKey partitionKey)
+        public async Task<ItemResponse<T>> DeleteItemAsync<T>(string id, PartitionKey partitionKey, CancellationToken cancellationToken = default)
         {
             var requestOptions = CreateItemRequestOptions();
-            return await _cosmosContainer.DeleteItemAsync<T>(id, partitionKey, requestOptions);
+            return await _cosmosContainer.DeleteItemAsync<T>(id, partitionKey, requestOptions, cancellationToken);
+        }
+
+        /// <summary>
+        /// レコードを削除する。429 (Too Many Requests) の場合は待機して成功するかキャンセルされるまで再試行する
+        /// </summary>
+        /// <param name="id">削除するアイテムのID</param>
+        /// <param name="partitionKey">パーティションキー</param>
+        /// <param name="onThrottled">429 を受けて再試行するたびに呼び出される処理</param>
+        /// <param name="cancellationToken">キャンセル通知</param>
+        /// <returns>削除処理の完了を表す Task</returns>
+        public async Task DeleteItemWithThrottlingRetryAsync(string id, PartitionKey partitionKey, Action onThrottled, CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                try
+                {
+                    var requestOptions = CreateItemRequestOptions();
+                    await _cosmosContainer.DeleteItemAsync<object>(id, partitionKey, requestOptions, cancellationToken);
+                    return;
+                }
+                catch (CosmosException ex) when (ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+                {
+                    onThrottled?.Invoke();
+
+                    // サーバーが指定した待機時間に従う。指定がない場合は 1 秒待機する
+                    var delay = ex.RetryAfter is TimeSpan retryAfter && retryAfter > TimeSpan.Zero
+                        ? retryAfter
+                        : TimeSpan.FromSeconds(1);
+                    await Task.Delay(delay, cancellationToken);
+                }
+            }
         }
 
         /// <summary>
@@ -724,7 +774,6 @@ namespace CosmosDBClient.CosmosDB
             catch (Exception ex) when (!_bypassProxy && IsProxyAuthenticationError(ex))
             {
                 _bypassProxy = true;
-                _cosmosClient?.Dispose();
                 _cosmosClient = CreateCosmosClient(_currentConnectionString);
                 return await GetDatabaseNamesCoreAsync();
             }
@@ -795,7 +844,17 @@ namespace CosmosDBClient.CosmosDB
         {
             var requestOptions = CreateContainerRequestOptions();
             var containerProperties = await _cosmosContainer.ReadContainerAsync(requestOptions);
-            var partitionKeyPaths = containerProperties.Resource.PartitionKeyPaths;
+            return BuildPartitionKey(jsonObject, containerProperties.Resource.PartitionKeyPaths);
+        }
+
+        /// <summary>
+        /// 取得済みのパーティションキーパスを使ってパーティションキーを構築する
+        /// </summary>
+        /// <param name="jsonObject">JSONオブジェクト</param>
+        /// <param name="partitionKeyPaths">パーティションキーパス</param>
+        /// <returns>パーティションキー</returns>
+        public PartitionKey BuildPartitionKey(JObject jsonObject, IEnumerable<string> partitionKeyPaths)
+        {
             var partitionKeyBuilder = new PartitionKeyBuilder();
 
             foreach (var path in partitionKeyPaths)
